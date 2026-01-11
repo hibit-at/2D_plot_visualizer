@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>2DPlot Visualizer</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            display: flex;
+            height: 100vh;
+            font-family: sans-serif;
+            overflow: hidden;
+        }
+
+        /* 左側のコントロールパネル */
+        #sidebar {
+            width: 300px;
+            background-color: #f0f0f0;
+            padding: 15px;
+            box-shadow: 2px 0 5px rgba(0,0,0,0.1);
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            z-index: 10;
+            overflow-y: auto;
+        }
+
+        textarea {
+            width: 100%;
+            height: 150px;
+            font-family: monospace;
+            resize: vertical;
+            box-sizing: border-box;
+        }
+
+        button {
+            padding: 8px;
+            cursor: pointer;
+            font-weight: bold;
+            border-radius: 4px;
+        }
+
+        .btn-primary { background-color: #007bff; color: white; border: none; }
+        .btn-warning { background-color: #ffc107; color: #333; border: 1px solid #d39e00; }
+        .btn-primary:hover { background-color: #0056b3; }
+        .btn-warning:hover { background-color: #e0a800; }
+
+        .control-group {
+            background: #fff;
+            padding: 10px;
+            border-radius: 4px;
+            border: 1px solid #ddd;
+        }
+
+        .control-group label {
+            display: block;
+            margin-bottom: 5px;
+            font-weight: bold;
+            font-size: 0.9em;
+        }
+        
+        input[type="range"] {
+            width: 100%;
+        }
+
+        .info {
+            font-size: 0.9em;
+            color: #555;
+            margin-top: auto;
+        }
+
+        /* 右側のキャンバスエリア */
+        #canvas-container {
+            flex-grow: 1;
+            position: relative;
+            background-color: #fff;
+            cursor: crosshair;
+            overflow: hidden;
+        }
+
+        canvas {
+            display: block;
+        }
+    </style>
+</head>
+<body>
+
+<div id="sidebar">
+    <h3>2DPlot Visualizer</h3>
+    
+    <div>
+        <label><b>入力データ</b></label>
+        <textarea id="inputData" placeholder="Sample:&#10;3&#10;1 1&#10;1 2&#10;1 3"></textarea>
+    </div>
+    <button class="btn-primary" onclick="loadData()">入力を読み込む</button>
+    
+    <div class="control-group">
+        <label for="pointSizeRange">点のサイズ</label>
+        <input type="range" id="pointSizeRange" min="2" max="30" value="8" oninput="updatePointSize(this.value)">
+    </div>
+
+    <div class="control-group">
+        <button class="btn-warning" style="width:100%" onclick="undoLine()">線を1つ戻す (Ctrl+Z)</button>
+    </div>
+    
+    <div class="info">
+        <p><b>操作方法:</b></p>
+        <ul style="padding-left: 20px; margin: 5px 0;">
+            <li><b>ホイール:</b> 拡大/縮小</li>
+            <li><b>ドラッグ:</b> 画面移動</li>
+            <li><b>クリック:</b> 点を選択/接続</li>
+            <li><b>Ctrl+Z:</b> 線のUndo</li>
+        </ul>
+        <div id="status" style="margin-top:10px; font-weight:bold;">Points: 0, Lines: 0</div>
+    </div>
+</div>
+
+<div id="canvas-container">
+    <canvas id="plotCanvas"></canvas>
+</div>
+
+<script>
+    const canvas = document.getElementById('plotCanvas');
+    const ctx = canvas.getContext('2d');
+    const container = document.getElementById('canvas-container');
+    const statusDiv = document.getElementById('status');
+    const pointSizeLabel = document.getElementById('pointSizeVal');
+
+    // 状態管理
+    let points = []; // {x, y, id}
+    let edges = [];  // {u, v}
+    
+    // 表示設定
+    let pointRadius = 8; 
+
+    // 表示変換パラメータ
+    let transform = {
+        scale: 1,
+        offsetX: 0,
+        offsetY: 0
+    };
+
+    // 操作状態
+    let isDragging = false;
+    let startDragPos = { x: 0, y: 0 };
+    let selectedPointIndex = -1; // -1は未選択
+
+    // 初期化とリサイズ処理
+    function resizeCanvas() {
+        canvas.width = container.clientWidth;
+        canvas.height = container.clientHeight;
+        draw();
+    }
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+
+    // ---------------------------------------------------------
+    // UI操作
+    // ---------------------------------------------------------
+    function updatePointSize(val) {
+        pointRadius = parseInt(val);
+        // pointSizeLabel.innerText = pointRadius;
+        draw();
+    }
+
+    // ---------------------------------------------------------
+    // データ読み込み・Undo機能
+    // ---------------------------------------------------------
+    function loadData() {
+        const text = document.getElementById('inputData').value.trim();
+        if (!text) return;
+
+        const tokens = text.split(/\s+/);
+        
+        points = [];
+        edges = [];
+        selectedPointIndex = -1;
+
+        let tokenIdx = 0;
+        if (tokens.length === 0) return;
+
+        // Nの読み込み
+        const N = parseInt(tokens[tokenIdx++]);
+        
+        if (isNaN(N)) {
+            alert("入力形式エラー: 最初の数値(N)が見つかりません");
+            return;
+        }
+
+        // 座標の読み込み
+        for (let i = 0; i < N; i++) {
+            if (tokenIdx + 1 >= tokens.length) break;
+            const x = parseInt(tokens[tokenIdx++]);
+            const y = -parseInt(tokens[tokenIdx++]);
+            points.push({ x, y, id: i });
+        }
+
+        fitToScreen();
+        updateStatus();
+        draw();
+    }
+
+    function undoLine() {
+        if (edges.length > 0) {
+            edges.pop(); 
+            updateStatus();
+            draw();
+        }
+    }
+
+    window.addEventListener('keydown', function(e) {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'z') {
+            e.preventDefault();
+            undoLine();
+        }
+    });
+
+    // ---------------------------------------------------------
+    // 座標変換・描画ロジック
+    // ---------------------------------------------------------
+    
+    function toScreen(x, y) {
+        return {
+            x: x * transform.scale + transform.offsetX,
+            y: y * transform.scale + transform.offsetY 
+        };
+    }
+
+    function toWorld(sx, sy) {
+        return {
+            x: (sx - transform.offsetX) / transform.scale,
+            y: (sy - transform.offsetY) / transform.scale
+        };
+    }
+
+    // 【修正箇所】 ゼロ除算やInfinityを回避した堅牢なロジックに変更
+    function fitToScreen() {
+        if (points.length === 0) return;
+
+        // 1. Min/Maxの計算
+        let minX = Infinity, maxX = -Infinity;
+        let minY = Infinity, maxY = -Infinity;
+
+        points.forEach(p => {
+            if (p.x < minX) minX = p.x;
+            if (p.x > maxX) maxX = p.x;
+            if (p.y < minY) minY = p.y;
+            if (p.y > maxY) maxY = p.y;
+        });
+
+        const dataW = maxX - minX;
+        const dataH = maxY - minY;
+        
+        // パディングを考慮した利用可能サイズ
+        const padding = 60;
+        // キャンバスが小さすぎる場合の保護
+        const availableW = Math.max(10, canvas.width - padding * 2);
+        const availableH = Math.max(10, canvas.height - padding * 2);
+
+        // 2. スケールの計算 (エラーが多発するため 100 固定）
+        transform.scale = 100;
+        
+        // 3. センタリングのためのオフセット計算
+        // コンテンツの中央
+        const contentCenterX = (minX + maxX) / 2;
+        const contentCenterY = (minY + maxY) / 2;
+        
+        // 画面の中央
+        const screenCenterX = canvas.width / 2;
+        const screenCenterY = canvas.height / 2;
+
+        // オフセット = 画面中央 - (コンテンツ中央 * スケール)
+        transform.offsetX = screenCenterX - contentCenterX * transform.scale;
+        transform.offsetY = screenCenterY - contentCenterY * transform.scale;
+    }
+
+    function draw() {
+        // 背景クリア
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        
+        drawGrid();
+
+        // 線の描画
+        ctx.strokeStyle = '#007bff';
+        ctx.lineWidth = Math.max(2, pointRadius / 3); 
+        ctx.beginPath();
+        edges.forEach(edge => {
+            const p1 = points[edge.u];
+            const p2 = points[edge.v];
+            const s1 = toScreen(p1.x, p1.y);
+            const s2 = toScreen(p2.x, p2.y);
+            ctx.moveTo(s1.x, s1.y);
+            ctx.lineTo(s2.x, s2.y);
+        });
+        ctx.stroke();
+
+        // 点の描画
+        ctx.font = '12px Arial';
+        
+        points.forEach((p, index) => {
+            const s = toScreen(p.x, p.y);
+            
+            // 画面外の点は描画をスキップして高速化（簡易カリング）
+            if (s.x < -50 || s.x > canvas.width + 50 || s.y < -50 || s.y > canvas.height + 50) return;
+
+            ctx.beginPath();
+            ctx.arc(s.x, s.y, pointRadius * 2, 0, Math.PI * 2);
+            
+            if (index === selectedPointIndex) {
+                ctx.fillStyle = '#dc3545'; // 選択中は赤
+                ctx.fill();
+                ctx.strokeStyle = '#000';
+                ctx.lineWidth = 2;
+                ctx.stroke();
+            } else {
+                ctx.fillStyle = '#007bff'; // 通常は青
+                ctx.fill();
+            }
+            
+            ctx.fillStyle = '#333';
+            ctx.font = "30px gothic";
+            ctx.fillText(index, s.x + pointRadius + 2, s.y - pointRadius - 2);
+        });
+    }
+
+    function drawGrid() {
+        const origin = toScreen(0, 0);
+        ctx.strokeStyle = '#ddd';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        
+        // グリッド範囲を画面全体カバーするように描画
+        // 垂直線 (Y軸)
+        if (origin.x >= 0 && origin.x <= canvas.width) {
+             ctx.moveTo(origin.x, 0);
+             ctx.lineTo(origin.x, canvas.height);
+        } else {
+             // 画面外でも一応描いておく（ドラッグ用）
+             const largeVal = 100000;
+             ctx.moveTo(origin.x, origin.y - largeVal);
+             ctx.lineTo(origin.x, origin.y + largeVal);
+        }
+
+        // 水平線 (X軸)
+        if (origin.y >= 0 && origin.y <= canvas.height) {
+             ctx.moveTo(0, origin.y);
+             ctx.lineTo(canvas.width, origin.y);
+        } else {
+             const largeVal = 100000;
+             ctx.moveTo(origin.x - largeVal, origin.y);
+             ctx.lineTo(origin.x + largeVal, origin.y);
+        }
+        ctx.stroke();
+    }
+
+    function updateStatus() {
+        statusDiv.innerText = `Points: ${points.length}, Lines: ${edges.length}`;
+    }
+
+    // ---------------------------------------------------------
+    // イベントハンドラ
+    // ---------------------------------------------------------
+
+    canvas.addEventListener('wheel', function(e) {
+        e.preventDefault();
+        const zoomIntensity = 0.1;
+        const rect = canvas.getBoundingClientRect();
+        const mouseX = e.clientX - rect.left;
+        const mouseY = e.clientY - rect.top;
+        const worldPos = toWorld(mouseX, mouseY);
+
+        const delta = e.deltaY < 0 ? 1 + zoomIntensity : 1 / (1 + zoomIntensity);
+        transform.scale *= delta;
+
+        transform.offsetX = mouseX - worldPos.x * transform.scale;
+        transform.offsetY = mouseY - worldPos.y * transform.scale;
+
+        draw();
+    }, { passive: false });
+
+    canvas.addEventListener('mousedown', function(e) {
+        isDragging = false;
+        startDragPos = { x: e.clientX, y: e.clientY };
+        window.addEventListener('mousemove', onMouseMove);
+        window.addEventListener('mouseup', onMouseUp);
+    });
+
+    function onMouseMove(e) {
+        const dx = e.clientX - startDragPos.x;
+        const dy = e.clientY - startDragPos.y;
+        
+        if (!isDragging && (Math.abs(dx) > 3 || Math.abs(dy) > 3)) {
+            isDragging = true;
+        }
+
+        if (isDragging) {
+            transform.offsetX += dx;
+            transform.offsetY += dy;
+            startDragPos = { x: e.clientX, y: e.clientY };
+            draw();
+        }
+    }
+
+    function onMouseUp(e) {
+        window.removeEventListener('mousemove', onMouseMove);
+        window.removeEventListener('mouseup', onMouseUp);
+
+        if (!isDragging) {
+            handleClick(e);
+        }
+        isDragging = false;
+    }
+
+    function handleClick(e) {
+        const rect = canvas.getBoundingClientRect();
+        const clickX = e.clientX - rect.left;
+        const clickY = e.clientY - rect.top;
+        
+        const hitThreshold = pointRadius + 5; 
+        
+        let clickedIndex = -1;
+        let minDistSq = hitThreshold * hitThreshold;
+
+        for (let i = 0; i < points.length; i++) {
+            const s = toScreen(points[i].x, points[i].y);
+            // 画面外の点はクリック判定もスキップ
+            if (s.x < -50 || s.x > canvas.width + 50 || s.y < -50 || s.y > canvas.height + 50) continue;
+
+            const dx = s.x - clickX;
+            const dy = s.y - clickY;
+            const distSq = dx*dx + dy*dy;
+            
+            if (distSq <= minDistSq) {
+                clickedIndex = i;
+                minDistSq = distSq;
+            }
+        }
+
+        if (clickedIndex !== -1) {
+            if (selectedPointIndex === -1) {
+                selectedPointIndex = clickedIndex;
+            } else if (selectedPointIndex === clickedIndex) {
+                selectedPointIndex = -1;
+            } else {
+                const exists = edges.some(edge => 
+                    (edge.u === selectedPointIndex && edge.v === clickedIndex) ||
+                    (edge.u === clickedIndex && edge.v === selectedPointIndex)
+                );
+
+                if (!exists) {
+                    edges.push({ u: selectedPointIndex, v: clickedIndex });
+                }
+                selectedPointIndex = -1; 
+                updateStatus();
+            }
+            draw();
+        } else {
+            if (selectedPointIndex !== -1) {
+                selectedPointIndex = -1;
+                draw();
+            }
+        }
+    }
+
+    loadData();
+
+</script>
+</body>
+</html>
